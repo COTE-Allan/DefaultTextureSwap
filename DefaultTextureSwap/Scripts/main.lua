@@ -24,6 +24,13 @@ local Config = {
     -- with its parameter name, use it to find the ones that don't swap
     DebugTextures = false,
 
+    -- prints every time the custom texture actually gets (re)imported from
+    -- disk, with a running count, its object address, and time since the
+    -- last import. used to check whether GetCustomTexture reimports more
+    -- often than once per train swap, ie. whether old textures are piling
+    -- up faster than the engine collects them
+    DebugTextureCache = true,
+
     -- fresh save equips F1_S11 by default, we want F1_S01
     DecalToReplace   = "F1_S11",
     DecalReplacement = "F1_S01",
@@ -69,6 +76,10 @@ local Config = {
 local LoadedTexture = nil
 local is_mod_disabled = false
 
+-- diagnostics only, see Config.DebugTextureCache
+local textureImportCount = 0
+local lastImportClock    = nil
+
 -- defined further down, it needs the save state (waiters, saveGen)
 local DisableMod
 
@@ -100,6 +111,25 @@ local function GetCustomTexture()
     -- it's transient so it dies with the level and gets rebuilt after
     LoadedTexture = tex
     print("[TextureSwap] png loaded\n")
+
+    if Config.DebugTextureCache then
+        textureImportCount = textureImportCount + 1
+
+        local now = os.clock()
+        local sinceLast = "n/a"
+        if lastImportClock then
+            sinceLast = string.format("%.1fs", now - lastImportClock)
+        end
+        lastImportClock = now
+
+        local addr = nil
+        pcall(function() addr = tex:GetAddress() end)
+
+        print(string.format(
+            "[TextureSwap][diag] reimport #%d addr=%s since_last=%s\n",
+            textureImportCount, tostring(addr), sinceLast))
+    end
+
     return LoadedTexture
 end
 
