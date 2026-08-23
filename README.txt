@@ -9,6 +9,10 @@ Installation:
 - Drag and drop the UE4SS_Signature folder in \SteamLibrary\steamapps\common\Denshattack\Denshattack_Proto\Binaries\Win64\ue4ss
 - In mods.txt (located in the mods folder), turn on the mod by adding "DefaultTextureSwap : 1"
 
+Updating the mod:
+- Drag and drop the Scripts folder in \SteamLibrary\steamapps\common\Denshattack\Denshattack_Proto\Binaries\Win64\ue4ss\Mods\DefaultTextureSwap
+That's it!
+
 How to use:
 Swap the custom.png file in the DefautTextureSwap folder, use the SkinCreationPack folder to learn how to do your own skins.
 

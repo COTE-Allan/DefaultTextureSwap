@@ -1,7 +1,8 @@
 --[[
     DefaultTextureSwap by Cielesis
-    swaps the sticker decal textures for a user provided png, and equips
-    F1_S01 instead of F1_S11 when the save is fresh.
+    swaps the sticker decal textures for a user provided png. F1_S01 is
+    always swapped; F1_S11, the sticker every train starts with, only gets
+    swapped while the save is fresh, since a real save keeps its original.
 --]]
 
 local ueHelpersOk, UEHelpers = pcall(require, "UEHelpers")
@@ -10,15 +11,15 @@ if not ueHelpersOk then UEHelpers = nil end
 local Config = {
     PngPath = "./ue4ss/Mods/DefaultTextureSwap/custom.png",
 
-    -- only swap when the game is about to draw one of these, otherwise
-    -- every other sticker and the train previews get hit too.
-    -- S11 stays out on purpose: it's the decal every train starts with, so
-    -- painting over it would hit previews and every other train. fresh
-    -- saves get moved off it by the decal swap below instead
+    -- always swapped, regardless of save state
     TargetTextures = {
         "Sticker_F1_S01",
     },
     TargetParameter = "Texture",
+
+    -- the sticker every train starts with. only swapped while the save is
+    -- fresh (see NewSaveMaxLevels below), a real save keeps its own S11
+    FreshSaveTexture = "Sticker_F1_S11",
 
     -- prints every sticker texture going through SetTextureParameterValue
     -- with its parameter name, use it to find the ones that don't swap
@@ -31,10 +32,15 @@ local Config = {
     -- up faster than the engine collects them
     DebugTextureCache = true,
 
-    -- fresh save equips F1_S11 by default, we want F1_S01
-    DecalToReplace   = "F1_S11",
-    DecalReplacement = "F1_S01",
-    ApplyDecalPath   = "/Game/Denshattack/Blueprints/Core/BP_TrainCharacter.BP_TrainCharacter_C:ApplyDecal",
+    -- the custom texture is transient, so the engine's GC can reclaim it
+    -- any time nothing currently references it, not just once per level as
+    -- intended (see reimport spam in DebugTextureCache). each reimport does
+    -- a synchronous disk read + PNG decode + GPU upload right inside the
+    -- SetTextureParameterValue hot path, so back-to-back reimports mean
+    -- back-to-back frame hitches. this puts a floor under how often we're
+    -- willing to pay that cost: within the window, the sticker just keeps
+    -- whatever texture it already had instead of forcing a reload
+    MinReimportInterval = 5.0,
 
     -- 2 levels or less in the save means the run just started
     SaveGameClass    = "Densha_SaveGame_C",
@@ -60,10 +66,6 @@ local Config = {
     PollStableReads = 3,
     PollMaxReads    = 100,
 
-    -- anything waiting on the save state gives up after this and falls
-    -- back to a plain read, so it has to outlast the poll window above
-    ResolveTimeout = 12000,
-
     -- ImportFileAsTexture2D needs a player context, which doesn't exist
     -- for the first few seconds. how long we keep looking for one
     WarmUpInterval = 2000,
@@ -76,16 +78,23 @@ local Config = {
 local LoadedTexture = nil
 local is_mod_disabled = false
 
--- diagnostics only, see Config.DebugTextureCache
+-- also gates Config.MinReimportInterval, not just the DebugTextureCache print
 local textureImportCount = 0
 local lastImportClock    = nil
 
--- defined further down, it needs the save state (waiters, saveGen)
+-- defined further down, it needs the save state (saveGen)
 local DisableMod
 
 local function GetCustomTexture()
     if (LoadedTexture and LoadedTexture:IsValid()) or is_mod_disabled then
         return LoadedTexture
+    end
+
+    -- the old texture just got collected; if that's happening faster than
+    -- MinReimportInterval, don't chase it. skip the swap this time and let
+    -- whatever's already on the sticker stand until the window clears
+    if lastImportClock and (os.clock() - lastImportClock) < Config.MinReimportInterval then
+        return nil
     end
 
     local KRL = StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
@@ -112,15 +121,14 @@ local function GetCustomTexture()
     LoadedTexture = tex
     print("[TextureSwap] png loaded\n")
 
-    if Config.DebugTextureCache then
-        textureImportCount = textureImportCount + 1
+    textureImportCount = textureImportCount + 1
+    local now = os.clock()
 
-        local now = os.clock()
+    if Config.DebugTextureCache then
         local sinceLast = "n/a"
         if lastImportClock then
             sinceLast = string.format("%.1fs", now - lastImportClock)
         end
-        lastImportClock = now
 
         local addr = nil
         pcall(function() addr = tex:GetAddress() end)
@@ -130,7 +138,61 @@ local function GetCustomTexture()
             textureImportCount, tostring(addr), sinceLast))
     end
 
+    lastImportClock = now
+
     return LoadedTexture
+end
+
+-- ============================================================
+-- persistent texture holder
+--
+-- ImportFileAsTexture2D's texture has no real UPROPERTY reference keeping
+-- it alive once the MID that used it is destroyed, so the engine's GC can
+-- sweep it any time nothing currently holds it (that's what
+-- MinReimportInterval above is a safety net for). anchoring it instead to
+-- a MID this mod builds and roots itself means the texture stays
+-- referenced through the holder's own TextureParameterValues, and the
+-- holder stays referenced through RF_MarkAsRootSet, for the whole
+-- session, so it should only ever need to be imported once.
+--
+-- built lazily off whatever live sticker MID triggers the hook first, so
+-- we borrow a parent Material the game already has loaded instead of
+-- hardcoding an asset path that could change. entirely self-contained: it
+-- only touches an object this mod itself constructed, so a failure here
+-- can't corrupt game state, it just leaves MinReimportInterval doing the
+-- work alone like before
+-- ============================================================
+local TextureHolder = nil
+
+local function AnchorTexture(tex, sampleMID)
+    if TextureHolder or not tex or not sampleMID then return end
+
+    local ok, holder = pcall(function()
+        local MIDClass = StaticFindObject("/Script/Engine.MaterialInstanceDynamic")
+        if not MIDClass or not MIDClass:IsValid() then return nil end
+
+        local parent = sampleMID["Parent"]
+        if not parent or not parent:IsValid() then return nil end
+
+        local gi = FindFirstOf(Config.GameInstanceClass)
+        if not gi or not gi:IsValid() then return nil end
+
+        local h = StaticConstructObject(MIDClass, gi, FName("DefaultTextureSwap_Holder"),
+            EObjectFlags.RF_MarkAsRootSet, EInternalObjectFlags.RootSet)
+        if not h or not h:IsValid() then return nil end
+
+        h["Parent"] = parent
+        -- both the construction and this call have to succeed together,
+        -- otherwise we'd keep a holder around that isn't actually
+        -- protecting anything and never retry
+        h:SetTextureParameterValue(FName(Config.TargetParameter), tex)
+        return h
+    end)
+
+    if ok and holder then
+        TextureHolder = holder
+        print("[TextureSwap] anchored custom texture to a rooted holder, no more reimports expected\n")
+    end
 end
 
 -- ============================================================
@@ -138,15 +200,12 @@ end
 -- ============================================================
 local saveChecked = false
 local saveIsFresh = false
-local waiters     = {}
 
 -- bumped every time the save function starts, so a poll left over from a
 -- previous run can't come back and overwrite the current state
 local saveGen = 0
 
--- shuts everything down: no texture swap, no decal swap, no polling.
--- callbacks already queued are released with fresh=false, otherwise the
--- swapPending flags set by ApplyDecal would stay stuck forever
+-- shuts everything down: no texture swap, no polling
 DisableMod = function(reason)
     if is_mod_disabled then return end
     is_mod_disabled = true
@@ -158,10 +217,6 @@ DisableMod = function(reason)
     saveGen     = saveGen + 1   -- invalidates any poll still in flight
 
     print("[TextureSwap] mod disabled: " .. tostring(reason) .. "\n")
-
-    local queued = waiters
-    waiters = {}
-    for _, cb in ipairs(queued) do pcall(cb, false) end
 end
 
 -- LocalSave isn't always exposed by name depending on the build, so if
@@ -242,62 +297,10 @@ local function CountLevels(sg)
     return n
 end
 
--- everything queued up while the save was still resolving runs here
 local function SetSaveState(fresh, why)
     saveIsFresh = fresh
     saveChecked = true
     print(string.format("[TextureSwap] fresh save=%s (%s)\n", tostring(fresh), why))
-
-    local queued = waiters
-    waiters = {}
-    for _, cb in ipairs(queued) do pcall(cb, saveIsFresh) end
-end
-
--- fallback for when the mod gets (re)loaded after the save was already
--- resolved, so the hook below never fired for this session
-local function ResolveFromWorld()
-    local n = CountLevels(GetSaveObject())
-    if n == nil then return false end
-
-    SetSaveState(n <= Config.NewSaveMaxLevels, string.format("scan, levels=%d", n))
-    return true
-end
-
--- callbacks run either immediately or once the save state is resolved.
--- they can also fire from inside a hook, so anything calling back into
--- the game has to get itself off the hook stack first.
-local timeoutGen = -1
-
-local function WhenSaveResolved(cb)
-    -- mod is off: answer right away instead of queueing waiters nothing
-    -- would ever come along to drain
-    if is_mod_disabled then
-        cb(false)
-        return
-    end
-
-    if saveChecked then
-        cb(saveIsFresh)
-        return
-    end
-
-    waiters[#waiters + 1] = cb
-
-    -- the game re-applies the default decal a lot, and every one of those
-    -- lands here. one fallback timer per save transition is enough
-    if timeoutGen == saveGen then return end
-    timeoutGen = saveGen
-
-    local gen = saveGen
-    ExecuteWithDelay(Config.ResolveTimeout, function()
-        ExecuteInGameThread(function()
-            if is_mod_disabled then return end
-            if saveChecked or gen ~= saveGen then return end
-            if not ResolveFromWorld() then
-                SetSaveState(false, "timed out, leaving the default decal")
-            end
-        end)
-    end)
 end
 
 -- ============================================================
@@ -389,10 +392,24 @@ function(Context, ParameterName, Value)
     if not ParameterMatches(ParameterName) then return end
 
     local ok, tname = pcall(ReadTextureName, Value)
-    if not ok or not tname or not TargetSet[tname] then return end
+    if not ok or not tname then return end
+
+    -- S01 always swaps. S11 is the sticker every train starts with, so it
+    -- only swaps while the save is known to be fresh -- a real save keeps
+    -- its own S11 as-is
+    local isTarget = TargetSet[tname]
+        or (tname == Config.FreshSaveTexture and saveChecked and saveIsFresh)
+    if not isTarget then return end
 
     local tex = GetCustomTexture()
-    if tex then pcall(SetTexture, Value, tex) end
+    if not tex then return end
+
+    pcall(SetTexture, Value, tex)
+
+    if not TextureHolder then
+        local okc, mid = pcall(function() return Context:get() end)
+        if okc and mid and mid:IsValid() then AnchorTexture(tex, mid) end
+    end
 end)
 
 -- ============================================================
@@ -539,89 +556,16 @@ local function RegisterSaveHook()
     return ok
 end
 
--- ============================================================
--- default decal swap
--- ============================================================
-local hookDone = false
-
--- one pending flag per train instead of a global one: the game applies the
--- default decal on every reload, and two trains shouldn't block each other
-local swapPending = {}
-
-local function RegisterApplyDecalHook()
-    if hookDone then return true end
-
-    local ok, err = pcall(function()
-        RegisterHook(Config.ApplyDecalPath, function(Context, Decal)
-            -- with no png there's nothing to draw on S01, so the default
-            -- decal stays where it is
-            if is_mod_disabled then return end
-
-            local name = nil
-            pcall(function()
-                local raw = Decal:get()
-                name = raw and raw:ToString() or nil
-            end)
-            if name ~= Config.DecalToReplace then return end
-
-            local obj = nil
-            pcall(function() obj = Context:get() end)
-            if not obj or not obj:IsValid() then return end
-
-            local key = nil
-            pcall(function() key = obj:GetAddress() end)
-            if not key then return end
-
-            -- only skips the spam inside the delay window below, the swap
-            -- itself runs again on every reload as long as we're fresh
-            if swapPending[key] then return end
-            swapPending[key] = true
-
-            WhenSaveResolved(function(fresh)
-                if not fresh or is_mod_disabled then
-                    swapPending[key] = nil
-                    return
-                end
-
-                -- calling ApplyDecal straight from a hook re-enters
-                -- ProcessEvent while it's still running and hard freezes
-                -- the game, so it goes out of the hook stack
-                ExecuteWithDelay(50, function()
-                    ExecuteInGameThread(function()
-                        -- the png can fail during these 50ms, checked again
-                        if not is_mod_disabled and obj and obj:IsValid() then
-                            pcall(function()
-                                obj:ApplyDecal(FName(Config.DecalReplacement))
-                            end)
-                            print("[TextureSwap] swapped default decal\n")
-                        end
-                        swapPending[key] = nil
-                    end)
-                end)
-            end)
-        end)
-    end)
-
-    if ok then hookDone = true end
-    return ok, err
-end
-
 -- neither blueprint class is loaded yet when the mod starts
 local function TryHook(attempt)
     if is_mod_disabled then return end
     attempt = attempt or 1
 
-    local saveOk  = RegisterSaveHook()
-    local decalOk = RegisterApplyDecalHook()
-    if saveOk and decalOk then return end
+    local saveOk = RegisterSaveHook()
+    if saveOk then return end
 
     if attempt >= 20 then
-        if not saveOk then
-            print("[TextureSwap] couldn't hook Create/LoadSaveGame, falling back to a scan\n")
-        end
-        if not decalOk then
-            print("[TextureSwap] couldn't hook ApplyDecal\n")
-        end
+        print("[TextureSwap] couldn't hook Create/LoadSaveGame, falling back to a scan\n")
         return
     end
 
@@ -634,9 +578,9 @@ end
 -- warm up
 --
 -- the png used to be loaded on the first sticker that matched, so a bad
--- path only surfaced long after the decal swap had run. loading it as
--- soon as a PlayerController exists means either it works, or DisableMod
--- fires before ApplyDecal ever gets going
+-- path only surfaced long after a swap had already been attempted. loading
+-- it as soon as a PlayerController exists means either it works, or
+-- DisableMod fires before any sticker draw ever gets going
 -- ============================================================
 local function WarmUpTexture(attempt)
     if is_mod_disabled or (LoadedTexture and LoadedTexture:IsValid()) then return end
@@ -674,7 +618,6 @@ RegisterConsoleCommandHandler("resetsave", function()
 
     saveChecked = false
     saveIsFresh = false
-    waiters     = {}
     saveGen     = saveGen + 1
     print("[TextureSwap] save check reset\n")
     return true
@@ -686,8 +629,6 @@ RegisterConsoleCommandHandler("reloadpng", function()
     LoadedTexture   = nil
     saveChecked     = false
     saveIsFresh     = false
-    waiters         = {}
-    swapPending     = {}
     saveGen         = saveGen + 1
     print("[TextureSwap] reloading png\n")
 
